@@ -1,10 +1,13 @@
 /**
  * Popup UI Module
- * Renders domain boxes, collapsible event listener lists, settings controls,
- * and handles Language (EN/VI) + Light/Dark Mode theme updates.
+ * Renders domain boxes, collapsible event listener lists, live filter & rescan controls,
+ * settings panel, and Language (EN/VI) + Light/Dark Mode theme updates.
  */
 
 import { FOCUS_VISIBILITY_EVENTS, I18N } from "../config/settings.js";
+
+// Keep per-domain filter queries in memory so live background updates don't wipe user typing
+const domainFilterQueries = new Map();
 
 /**
  * Get the active translation dictionary ("en" default, or "vi").
@@ -36,6 +39,30 @@ function createArrowSvg() {
 }
 
 /**
+ * Create SVG refresh / rescan icon.
+ */
+function createRefreshSvg() {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.3");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+
+  const p1 = document.createElementNS(svgNS, "polyline");
+  p1.setAttribute("points", "23 4 23 10 17 10");
+  svg.appendChild(p1);
+
+  const p2 = document.createElementNS(svgNS, "path");
+  p2.setAttribute("d", "M20.49 15a9 9 0 1 1-2.12-9.36L23 10");
+  svg.appendChild(p2);
+
+  return svg;
+}
+
+/**
  * Create Sun SVG (shown in Dark Mode to switch to Light) or Moon SVG (shown in Light Mode to switch to Dark).
  */
 function createThemeIconSvg(theme) {
@@ -49,7 +76,6 @@ function createThemeIconSvg(theme) {
   svg.setAttribute("stroke-linejoin", "round");
 
   if (theme === "dark") {
-    // Sun icon
     const circle = document.createElementNS(svgNS, "circle");
     circle.setAttribute("cx", "12");
     circle.setAttribute("cy", "12");
@@ -75,7 +101,6 @@ function createThemeIconSvg(theme) {
       svg.appendChild(line);
     });
   } else {
-    // Moon icon
     const path = document.createElementNS(svgNS, "path");
     path.setAttribute("d", "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z");
     svg.appendChild(path);
@@ -92,6 +117,7 @@ export function applyThemeAndTranslations({
   headerTitleEl,
   domainInputEl,
   addBtnEl,
+  addCurrentTabBtnEl,
   langToggleBtnEl,
   langCodeEl,
   themeToggleBtnEl,
@@ -112,6 +138,10 @@ export function applyThemeAndTranslations({
   if (headerTitleEl) headerTitleEl.textContent = t.headerTitle;
   if (domainInputEl) domainInputEl.placeholder = t.domainPlaceholder;
   if (addBtnEl) addBtnEl.textContent = t.addBtn;
+  if (addCurrentTabBtnEl) {
+    addCurrentTabBtnEl.textContent = t.addCurrentTabBtn;
+    addCurrentTabBtnEl.title = t.addCurrentTabTitle;
+  }
 
   if (langCodeEl) {
     langCodeEl.textContent = lang.toUpperCase();
@@ -146,39 +176,116 @@ function sortEventNames(eventNames) {
   });
 }
 
+function populateListenerItems({
+  listenerUl,
+  eventNames,
+  listenersMap,
+  filterQuery,
+  domain,
+  t,
+  onToggleListener
+}) {
+  listenerUl.innerHTML = "";
+  const normalizedFilter = (filterQuery || "").trim().toLowerCase();
+  const visibleEvents = normalizedFilter
+    ? eventNames.filter((evt) => evt.toLowerCase().includes(normalizedFilter))
+    : eventNames;
+
+  if (visibleEvents.length === 0) {
+    const emptyLi = document.createElement("li");
+    emptyLi.className = "empty-listeners";
+    emptyLi.textContent = t.noFilterMatch;
+    listenerUl.appendChild(emptyLi);
+    return;
+  }
+
+  visibleEvents.forEach((evtName) => {
+    const isEnabled = listenersMap[evtName] !== false;
+
+    const itemLi = document.createElement("li");
+    itemLi.className = "listener-item";
+
+    const label = document.createElement("label");
+    label.className = "listener-label";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = `listener-name${isEnabled ? "" : " is-off"}`;
+    nameSpan.textContent = evtName;
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "listener-checkbox";
+    checkbox.checked = isEnabled;
+    checkbox.title = isEnabled ? t.checkboxOnTitle : t.checkboxOffTitle;
+
+    checkbox.addEventListener("change", () => {
+      onToggleListener(domain, evtName, checkbox.checked);
+    });
+
+    label.appendChild(nameSpan);
+    label.appendChild(checkbox);
+    itemLi.appendChild(label);
+    listenerUl.appendChild(itemLi);
+  });
+}
+
 /**
  * Render all domain boxes and their pop-down event listener lists.
- * Preserves scroll positions for both the outer domain list box and inner event listener lists.
+ * Preserves scroll positions AND active filter input focus across live updates.
  */
 export function renderDomainBoxes({
   domainListEl,
   domainListBoxEl,
   domainsData,
   settings,
+  activeMatchedDomain,
   onToggleExpand,
   onDeleteDomain,
   onToggleListener,
-  onToggleAllListeners
+  onToggleAllListeners,
+  onRescanDomain
 }) {
   const t = getDict(settings);
 
-  // Record current scroll positions before re-render
+  // Record current scroll positions & focused filter input before re-render
   const outerScrollTop = domainListBoxEl ? domainListBoxEl.scrollTop : 0;
   const innerScrollMap = {};
   domainListEl.querySelectorAll(".listener-list[data-domain]").forEach((listEl) => {
     innerScrollMap[listEl.dataset.domain] = listEl.scrollTop;
   });
 
-  domainListEl.innerHTML = "";
-  const domains = Object.keys(domainsData || {});
+  let focusedFilterDomain = null;
+  let selectionStart = null;
+  let selectionEnd = null;
+  const activeEl = document.activeElement;
+  if (
+    activeEl &&
+    activeEl.classList &&
+    activeEl.classList.contains("listener-filter-input") &&
+    activeEl.dataset.domain
+  ) {
+    focusedFilterDomain = activeEl.dataset.domain;
+    selectionStart = activeEl.selectionStart;
+    selectionEnd = activeEl.selectionEnd;
+  }
 
-  if (domains.length === 0) {
+  domainListEl.innerHTML = "";
+  const rawDomains = Object.keys(domainsData || {});
+
+  if (rawDomains.length === 0) {
     const emptyDiv = document.createElement("div");
     emptyDiv.className = "empty-domains";
     emptyDiv.textContent = t.emptyDomains;
     domainListEl.appendChild(emptyDiv);
     return;
   }
+
+  // Pin active tab's matched domain at the top for instant access
+  const domains = [...rawDomains].sort((a, b) => {
+    if (a === activeMatchedDomain && b !== activeMatchedDomain) return -1;
+    if (b === activeMatchedDomain && a !== activeMatchedDomain) return 1;
+    return 0;
+  });
 
   domains.forEach((domain) => {
     const entry = domainsData[domain] || { listeners: {}, expanded: false };
@@ -187,10 +294,11 @@ export function renderDomainBoxes({
     const totalCount = eventNames.length;
     const enabledCount = eventNames.filter((name) => listenersMap[name] !== false).length;
     const isExpanded = Boolean(entry.expanded);
+    const isActiveTab = domain === activeMatchedDomain;
 
     // 1. Domain Box container
     const li = document.createElement("li");
-    li.className = "domain-box";
+    li.className = `domain-box${isActiveTab ? " is-active-tab" : ""}`;
 
     // 2. Domain Header Row
     const header = document.createElement("div");
@@ -206,6 +314,15 @@ export function renderDomainBoxes({
     arrowBtn.setAttribute("aria-label", "Toggle event listeners list");
     arrowBtn.appendChild(createArrowSvg());
 
+    leftGroup.appendChild(arrowBtn);
+
+    if (isActiveTab) {
+      const dot = document.createElement("span");
+      dot.className = "active-dot";
+      dot.title = t.activeTabBadge;
+      leftGroup.appendChild(dot);
+    }
+
     const domainTitle = document.createElement("span");
     domainTitle.className = "domain-name";
     domainTitle.textContent = domain;
@@ -215,7 +332,6 @@ export function renderDomainBoxes({
     countBadge.textContent = `${enabledCount}/${totalCount}`;
     countBadge.title = t.badgeTitle(enabledCount, totalCount);
 
-    leftGroup.appendChild(arrowBtn);
     leftGroup.appendChild(domainTitle);
     leftGroup.appendChild(countBadge);
 
@@ -229,6 +345,7 @@ export function renderDomainBoxes({
     delBtn.textContent = t.deleteBtn;
     delBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      domainFilterQueries.delete(domain);
       onDeleteDomain(domain);
     });
 
@@ -240,13 +357,43 @@ export function renderDomainBoxes({
     const dropdown = document.createElement("div");
     dropdown.className = `listener-dropdown${isExpanded ? " expanded" : ""}`;
 
+    const createRescanButton = (withText = false) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-btn rescan-btn";
+      btn.title = t.rescanBtnTitle;
+      btn.appendChild(createRefreshSvg());
+      if (withText) {
+        const txt = document.createElement("span");
+        txt.textContent = t.rescanBtn;
+        btn.appendChild(txt);
+      }
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        btn.classList.add("spinning");
+        try {
+          if (typeof onRescanDomain === "function") {
+            await onRescanDomain(domain);
+          }
+        } finally {
+          setTimeout(() => btn.classList.remove("spinning"), 550);
+        }
+      });
+      return btn;
+    };
+
     if (totalCount === 0) {
       const emptyListeners = document.createElement("div");
       emptyListeners.className = "empty-listeners";
-      emptyListeners.textContent = t.emptyListeners;
+
+      const msgSpan = document.createElement("span");
+      msgSpan.textContent = t.emptyListeners;
+      emptyListeners.appendChild(msgSpan);
+      emptyListeners.appendChild(createRescanButton(true));
+
       dropdown.appendChild(emptyListeners);
     } else {
-      // Quick toolbar with All On / All Off
+      // Quick toolbar with Rescan / All On / All Off
       const toolbar = document.createElement("div");
       toolbar.className = "listener-toolbar";
 
@@ -255,6 +402,8 @@ export function renderDomainBoxes({
 
       const bulkActions = document.createElement("div");
       bulkActions.className = "bulk-actions";
+
+      const rescanBtn = createRescanButton(false);
 
       const allOnBtn = document.createElement("button");
       allOnBtn.type = "button";
@@ -268,44 +417,53 @@ export function renderDomainBoxes({
       allOffBtn.textContent = t.allOffBtn;
       allOffBtn.addEventListener("click", () => onToggleAllListeners(domain, false));
 
+      bulkActions.appendChild(rescanBtn);
       bulkActions.appendChild(allOnBtn);
       bulkActions.appendChild(allOffBtn);
       toolbar.appendChild(labelSpan);
       toolbar.appendChild(bulkActions);
       dropdown.appendChild(toolbar);
 
-      // Scrollable Event Listeners List: [eventlistener name] [checkmark box for on/off]
+      // Scrollable Event Listeners List
       const listenerUl = document.createElement("ul");
       listenerUl.className = "listener-list";
       listenerUl.dataset.domain = domain;
 
-      eventNames.forEach((evtName) => {
-        const isEnabled = listenersMap[evtName] !== false;
+      const savedFilter = domainFilterQueries.get(domain) || "";
 
-        const itemLi = document.createElement("li");
-        itemLi.className = "listener-item";
+      if (totalCount >= 8 || savedFilter) {
+        const filterInput = document.createElement("input");
+        filterInput.type = "text";
+        filterInput.className = "listener-filter-input";
+        filterInput.dataset.domain = domain;
+        filterInput.placeholder = t.filterPlaceholder;
+        filterInput.value = savedFilter;
+        filterInput.autocomplete = "off";
 
-        const label = document.createElement("label");
-        label.className = "listener-label";
-
-        const nameSpan = document.createElement("span");
-        nameSpan.className = `listener-name${isEnabled ? "" : " is-off"}`;
-        nameSpan.textContent = evtName;
-
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.className = "listener-checkbox";
-        checkbox.checked = isEnabled;
-        checkbox.title = isEnabled ? t.checkboxOnTitle : t.checkboxOffTitle;
-
-        checkbox.addEventListener("change", () => {
-          onToggleListener(domain, evtName, checkbox.checked);
+        filterInput.addEventListener("input", () => {
+          domainFilterQueries.set(domain, filterInput.value);
+          populateListenerItems({
+            listenerUl,
+            eventNames,
+            listenersMap,
+            filterQuery: filterInput.value,
+            domain,
+            t,
+            onToggleListener
+          });
         });
 
-        label.appendChild(nameSpan);
-        label.appendChild(checkbox);
-        itemLi.appendChild(label);
-        listenerUl.appendChild(itemLi);
+        dropdown.appendChild(filterInput);
+      }
+
+      populateListenerItems({
+        listenerUl,
+        eventNames,
+        listenersMap,
+        filterQuery: savedFilter,
+        domain,
+        t,
+        onToggleListener
       });
 
       dropdown.appendChild(listenerUl);
@@ -315,7 +473,7 @@ export function renderDomainBoxes({
     domainListEl.appendChild(li);
   });
 
-  // Restore scroll positions
+  // Restore scroll positions & filter focus
   if (domainListBoxEl) {
     domainListBoxEl.scrollTop = outerScrollTop;
   }
@@ -325,6 +483,20 @@ export function renderDomainBoxes({
       listEl.scrollTop = savedScroll;
     }
   });
+
+  if (focusedFilterDomain) {
+    const targetInput = domainListEl.querySelector(
+      `.listener-filter-input[data-domain="${CSS.escape(focusedFilterDomain)}"]`
+    );
+    if (targetInput) {
+      targetInput.focus();
+      if (typeof selectionStart === "number" && typeof selectionEnd === "number") {
+        try {
+          targetInput.setSelectionRange(selectionStart, selectionEnd);
+        } catch (_) {}
+      }
+    }
+  }
 }
 
 /**

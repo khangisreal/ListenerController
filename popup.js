@@ -1,6 +1,7 @@
 /**
- * CheapTrick - Popup Controller (ES Module)
- * Connects UI events with the storage module, i18n, theme switcher, and background service worker.
+ * ListenerController - Popup Controller (ES Module)
+ * Connects UI events with the background serialized write queue, i18n, theme switcher,
+ * active-tab quick detection, and multi-frame deep rescanning.
  */
 
 import { STORAGE_KEYS } from "./config/settings.js";
@@ -12,7 +13,9 @@ import {
   setDomainExpanded,
   setEventListenerState,
   setAllListenersForDomain,
-  updateSettings
+  updateSettings,
+  normalizeDomain,
+  findMatchingDomain
 } from "./modules/storage.js";
 import {
   applyThemeAndTranslations,
@@ -20,7 +23,7 @@ import {
   renderSettingsPanel
 } from "./modules/ui.js";
 
-// Apply cached theme synchronously on frame 0 so opening the popup never flashes or animates from light to dark
+// Apply cached theme synchronously on frame 0 so opening the popup never flashes from light to dark
 try {
   const cachedTheme = localStorage.getItem("__cheaptrick_ui_theme__");
   if (cachedTheme === "dark" || cachedTheme === "light") {
@@ -32,6 +35,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const headerTitle = document.getElementById("headerTitle");
   const domainInput = document.getElementById("domainInput");
   const addBtn = document.getElementById("addBtn");
+  const addCurrentTabBtn = document.getElementById("addCurrentTabBtn");
   const domainList = document.getElementById("domainList");
   const domainListBox = document.getElementById("domainListBox");
   const langToggleBtn = document.getElementById("langToggleBtn");
@@ -40,71 +44,195 @@ document.addEventListener("DOMContentLoaded", async () => {
   const settingsToggleBtn = document.getElementById("settingsToggleBtn");
   const settingsPanel = document.getElementById("settingsPanel");
 
-  function notifyDomainsUpdated(domainsData) {
-    const domains = Object.keys(domainsData || {});
-    chrome.runtime.sendMessage({ action: "updateDomains", domains }).catch(() => {});
+  let activeTabDomain = "";
+
+  async function detectActiveTabDomain() {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs && tabs[0];
+      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) {
+        activeTabDomain = normalizeDomain(new URL(tab.url).hostname);
+      } else {
+        activeTabDomain = "";
+      }
+    } catch (_) {
+      activeTabDomain = "";
+    }
   }
 
-  async function refreshUI() {
-    const { domainsData, settings } = await getState();
-
-    applyThemeAndTranslations({
-      settings,
-      headerTitleEl: headerTitle,
-      domainInputEl: domainInput,
-      addBtnEl: addBtn,
-      langToggleBtnEl: langToggleBtn,
-      langCodeEl: langCode,
-      themeToggleBtnEl: themeToggleBtn,
-      settingsToggleBtnEl: settingsToggleBtn
-    });
-
-    renderDomainBoxes({
-      domainListEl: domainList,
-      domainListBoxEl: domainListBox,
-      domainsData,
-      settings,
-      onToggleExpand: async (domain, expanded) => {
-        await setDomainExpanded(domain, expanded);
-        if (expanded) {
-          chrome.runtime.sendMessage({ action: "syncOpenTabs" }).catch(() => {});
-        }
-        await refreshUI();
-      },
-      onDeleteDomain: async (domain) => {
-        const updatedDomains = await removeDomain(domain);
-        notifyDomainsUpdated(updatedDomains);
-        await refreshUI();
-      },
-      onToggleListener: async (domain, eventName, isEnabled) => {
-        await setEventListenerState(domain, eventName, isEnabled);
-        await refreshUI();
-      },
-      onToggleAllListeners: async (domain, isEnabled) => {
-        await setAllListenersForDomain(domain, isEnabled);
-        await refreshUI();
+  /**
+   * Route storage mutations through `background.js`'s serialized `enqueueWrite` queue
+   * so UI interactions never clobber concurrent event listener discoveries from tabs.
+   */
+  async function mutateViaBackground(operation, payload = {}, fallbackFn) {
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: "mutateStorage",
+        operation,
+        ...payload
+      });
+      if (res && res.status === "ok") {
+        return res;
       }
-    });
+    } catch (_) {
+      // Fallback if service worker was temporarily unreachable
+    }
+    if (typeof fallbackFn === "function") {
+      return fallbackFn();
+    }
+    return {};
+  }
 
-    renderSettingsPanel(settingsPanel, settings, async (partialSettings) => {
-      await updateSettings(partialSettings);
+  // Coalesce rapid concurrent UI refreshes when background tabs discover multiple batches
+  let refreshInFlight = false;
+  let refreshQueued = false;
+
+  async function refreshUI() {
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
+    refreshInFlight = true;
+
+    try {
+      do {
+        refreshQueued = false;
+        const { domainsData, settings } = await getState();
+        const activeMatchedDomain = activeTabDomain
+          ? findMatchingDomain(activeTabDomain, domainsData)
+          : null;
+
+        // Show "+ Current Tab" button if active tab is an http(s) site not yet configured
+        if (addCurrentTabBtn) {
+          const showQuickAdd = Boolean(activeTabDomain && !activeMatchedDomain);
+          addCurrentTabBtn.classList.toggle("hidden", !showQuickAdd);
+        }
+
+        applyThemeAndTranslations({
+          settings,
+          headerTitleEl: headerTitle,
+          domainInputEl: domainInput,
+          addBtnEl: addBtn,
+          addCurrentTabBtnEl: addCurrentTabBtn,
+          langToggleBtnEl: langToggleBtn,
+          langCodeEl: langCode,
+          themeToggleBtnEl: themeToggleBtn,
+          settingsToggleBtnEl: settingsToggleBtn
+        });
+
+        renderDomainBoxes({
+          domainListEl: domainList,
+          domainListBoxEl: domainListBox,
+          domainsData,
+          settings,
+          activeMatchedDomain,
+          onToggleExpand: async (domain, expanded) => {
+            await mutateViaBackground(
+              "setDomainExpanded",
+              { domain, expanded },
+              () => setDomainExpanded(domain, expanded)
+            );
+            if (expanded) {
+              chrome.runtime
+                .sendMessage({ action: "rescanDomain", domain })
+                .catch(() => {});
+            }
+            await refreshUI();
+          },
+          onDeleteDomain: async (domain) => {
+            await mutateViaBackground("removeDomain", { domain }, async () => {
+              const updatedDomains = await removeDomain(domain);
+              chrome.runtime
+                .sendMessage({
+                  action: "updateDomains",
+                  domains: Object.keys(updatedDomains || {})
+                })
+                .catch(() => {});
+              return { domainsData: updatedDomains };
+            });
+            await refreshUI();
+          },
+          onToggleListener: async (domain, eventName, isEnabled) => {
+            await mutateViaBackground(
+              "setEventListenerState",
+              { domain, eventName, isEnabled },
+              () => setEventListenerState(domain, eventName, isEnabled)
+            );
+            await refreshUI();
+          },
+          onToggleAllListeners: async (domain, isEnabled) => {
+            await mutateViaBackground(
+              "setAllListenersForDomain",
+              { domain, isEnabled },
+              () => setAllListenersForDomain(domain, isEnabled)
+            );
+            await refreshUI();
+          },
+          onRescanDomain: async (domain) => {
+            await chrome.runtime
+              .sendMessage({ action: "rescanDomain", domain })
+              .catch(() => {});
+            await new Promise((r) => setTimeout(r, 180));
+            await refreshUI();
+          }
+        });
+
+        renderSettingsPanel(settingsPanel, settings, async (partialSettings) => {
+          await mutateViaBackground(
+            "updateSettings",
+            { partialSettings },
+            () => updateSettings(partialSettings)
+          );
+          await refreshUI();
+        });
+      } while (refreshQueued);
+    } finally {
+      refreshInFlight = false;
+    }
+  }
+
+  async function handleAddDomainValue(rawValue) {
+    const res = await mutateViaBackground(
+      "addDomain",
+      { rawDomain: rawValue },
+      async () => {
+        const fallbackRes = await addDomain(rawValue);
+        if (fallbackRes.added) {
+          await chrome.runtime
+            .sendMessage({
+              action: "updateDomains",
+              domains: Object.keys(fallbackRes.domainsData || {})
+            })
+            .catch(() => {});
+        }
+        return fallbackRes;
+      }
+    );
+
+    if (res && res.added) {
+      domainInput.value = "";
       await refreshUI();
-    });
+      return true;
+    }
+    return false;
   }
 
   async function handleAddDomain() {
     const rawValue = domainInput.value;
-    const { added, domainsData } = await addDomain(rawValue);
-    if (added) {
-      domainInput.value = "";
-      notifyDomainsUpdated(domainsData);
-      await refreshUI();
-    } else if (rawValue.trim()) {
+    const added = await handleAddDomainValue(rawValue);
+    if (!added && rawValue.trim()) {
       domainInput.select();
     }
   }
 
   addBtn.addEventListener("click", handleAddDomain);
+
+  if (addCurrentTabBtn) {
+    addCurrentTabBtn.addEventListener("click", async () => {
+      if (!activeTabDomain) return;
+      await handleAddDomainValue(activeTabDomain);
+    });
+  }
 
   domainInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
@@ -117,7 +245,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   langToggleBtn.addEventListener("click", async () => {
     const { settings } = await getState();
     const nextLang = settings.language === "en" ? "vi" : "en";
-    await updateSettings({ language: nextLang });
+    await mutateViaBackground(
+      "updateSettings",
+      { partialSettings: { language: nextLang } },
+      () => updateSettings({ language: nextLang })
+    );
     await refreshUI();
   });
 
@@ -126,7 +258,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.body.classList.add("theme-animate");
     const { settings } = await getState();
     const nextTheme = settings.theme === "dark" ? "light" : "dark";
-    await updateSettings({ theme: nextTheme });
+    await mutateViaBackground(
+      "updateSettings",
+      { partialSettings: { theme: nextTheme } },
+      () => updateSettings({ theme: nextTheme })
+    );
     await refreshUI();
   });
 
@@ -146,8 +282,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  // Initialize state and request active tabs to flush any discovered listeners
+  // Initialize state, detect active tab, and request open tabs & subframes to flush all listeners
   await migrateLegacyStorage();
+  await detectActiveTabDomain();
   await refreshUI();
   chrome.runtime.sendMessage({ action: "syncOpenTabs" }).catch(() => {});
 });

@@ -10,19 +10,70 @@ import {
 } from "../config/settings.js";
 
 /**
- * Normalize raw user input (URL or hostname) into a clean domain string.
- * e.g. "https://www.Example.com/exam/123" -> "example.com"
+ * Normalize raw user input (URL, origin, or hostname) into a clean hostname string
+ * without protocol, credentials, `www.`, port, path, or trailing dots.
+ * e.g. "https://www.Example.com:8443/exam/123" -> "example.com"
+ *      "http://localhost:5173/app" -> "localhost"
  */
 export function normalizeDomain(rawInput) {
   if (!rawInput || typeof rawInput !== "string") return "";
-  return rawInput
+  let trimmed = rawInput.trim();
+  if (!trimmed) return "";
+
+  let hostname = "";
+  try {
+    const withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+    const parsed = new URL(withProto);
+    hostname = parsed.hostname || "";
+  } catch (_) {
+    hostname = trimmed
+      .toLowerCase()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split("/")[0]
+      .split("?")[0]
+      .split("#")[0];
+    if (hostname.includes("@")) {
+      hostname = hostname.split("@").pop();
+    }
+    if (hostname.startsWith("[")) {
+      const closeIdx = hostname.indexOf("]");
+      if (closeIdx !== -1) {
+        hostname = hostname.slice(0, closeIdx + 1);
+      }
+    } else if (hostname.includes(":")) {
+      hostname = hostname.split(":")[0];
+    }
+  }
+
+  hostname = hostname
     .trim()
     .toLowerCase()
-    .replace(/^(https?:\/\/)?(www\.)?/, "")
-    .split("/")[0]
-    .split("?")[0]
-    .split("#")[0]
-    .trim();
+    .replace(/^www\./, "")
+    .replace(/\.+$/, "");
+
+  if (!hostname || /\s/.test(hostname)) return "";
+  return hostname;
+}
+
+/**
+ * Build valid Chrome match patterns for a normalized domain.
+ * Avoids invalid `*.localhost` or `*.127.0.0.1` patterns that would cause
+ * `chrome.scripting.registerContentScripts` to throw and skip registration.
+ */
+export function buildMatchPatterns(domain) {
+  const clean = normalizeDomain(domain);
+  if (!clean) return [];
+
+  const isIpV4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(clean);
+  const isIpV6 = clean.startsWith("[") && clean.endsWith("]");
+  const isLocalhost = clean === "localhost" || clean.endsWith(".localhost");
+
+  if (isIpV4 || isIpV6 || isLocalhost) {
+    return [`*://${clean}/*`];
+  }
+  return [`*://*.${clean}/*`, `*://${clean}/*`];
 }
 
 /**
@@ -31,17 +82,19 @@ export function normalizeDomain(rawInput) {
 export function findMatchingDomain(hostname, domainsData) {
   if (!hostname || !domainsData) return null;
   const cleanHost = normalizeDomain(hostname);
-  const configuredDomains = Object.keys(domainsData);
+  if (!cleanHost) return null;
 
   if (domainsData[cleanHost]) {
     return cleanHost;
   }
 
   // Sort by length descending so more specific subdomains match first
-  const sorted = configuredDomains.sort((a, b) => b.length - a.length);
-  for (const domain of sorted) {
-    if (cleanHost === domain || cleanHost.endsWith(`.${domain}`)) {
-      return domain;
+  const sorted = Object.keys(domainsData).sort((a, b) => b.length - a.length);
+  for (const rawDomain of sorted) {
+    const cleanConfigured = normalizeDomain(rawDomain);
+    if (!cleanConfigured) continue;
+    if (cleanHost === cleanConfigured || cleanHost.endsWith(`.${cleanConfigured}`)) {
+      return rawDomain;
     }
   }
   return null;
@@ -59,7 +112,8 @@ export function getInitialEventState(eventName, settings) {
 }
 
 /**
- * Migrate legacy v1.0 `disabledDomains` array from chrome.storage.sync if present.
+ * Migrate legacy v1.0 `disabledDomains` array from chrome.storage.sync if present,
+ * and sanitize any v2.0.0 domain keys that contained ports or `www.`.
  */
 export async function migrateLegacyStorage() {
   try {
@@ -74,27 +128,62 @@ export async function migrateLegacyStorage() {
     };
 
     let domainsData = localData[STORAGE_KEYS.DOMAINS_DATA];
+    let needsSave = false;
 
     if (!domainsData) {
       domainsData = {};
-      const syncData = await chrome.storage.sync.get({
-        [STORAGE_KEYS.LEGACY_DOMAINS]: []
-      });
-      const legacyDomains = syncData[STORAGE_KEYS.LEGACY_DOMAINS] || [];
+      try {
+        const syncData = await chrome.storage.sync.get({
+          [STORAGE_KEYS.LEGACY_DOMAINS]: []
+        });
+        const legacyDomains = syncData[STORAGE_KEYS.LEGACY_DOMAINS] || [];
 
-      for (const rawDomain of legacyDomains) {
-        const domain = normalizeDomain(rawDomain);
-        if (domain && !domainsData[domain]) {
-          domainsData[domain] = createDomainEntry(settings);
+        for (const rawDomain of legacyDomains) {
+          const domain = normalizeDomain(rawDomain);
+          if (domain && !domainsData[domain]) {
+            domainsData[domain] = createDomainEntry(settings);
+          }
+        }
+      } catch (_) {
+        // Ignore sync storage errors
+      }
+      needsSave = true;
+    } else {
+      // Repair any previously stored keys that included `:port`, `www.`, or uppercase characters
+      const repaired = {};
+      for (const [rawKey, entry] of Object.entries(domainsData)) {
+        const cleanKey = normalizeDomain(rawKey);
+        if (!cleanKey) {
+          needsSave = true;
+          continue;
+        }
+        if (cleanKey !== rawKey) {
+          needsSave = true;
+        }
+        if (!repaired[cleanKey]) {
+          repaired[cleanKey] = {
+            listeners: { ...(entry && entry.listeners ? entry.listeners : {}) },
+            expanded: Boolean(entry && entry.expanded),
+            addedAt: (entry && entry.addedAt) || Date.now()
+          };
+        } else {
+          repaired[cleanKey].listeners = {
+            ...(entry && entry.listeners ? entry.listeners : {}),
+            ...repaired[cleanKey].listeners
+          };
+          repaired[cleanKey].expanded =
+            repaired[cleanKey].expanded || Boolean(entry && entry.expanded);
         }
       }
+      domainsData = repaired;
+      if (!localData[STORAGE_KEYS.SETTINGS]) {
+        needsSave = true;
+      }
+    }
 
+    if (needsSave) {
       await chrome.storage.local.set({
         [STORAGE_KEYS.DOMAINS_DATA]: domainsData,
-        [STORAGE_KEYS.SETTINGS]: settings
-      });
-    } else if (!localData[STORAGE_KEYS.SETTINGS]) {
-      await chrome.storage.local.set({
         [STORAGE_KEYS.SETTINGS]: settings
       });
     }
@@ -118,7 +207,7 @@ export function createDomainEntry(settings = DEFAULT_SETTINGS) {
   }
   return {
     listeners,
-    expanded: false,
+    expanded: true,
     addedAt: Date.now()
   };
 }
@@ -212,18 +301,40 @@ export async function setAllListenersForDomain(domain, isEnabled) {
 }
 
 /**
+ * Resolve which configured domain applies to a frame, checking the frame's own hostname
+ * first and falling back to the parent tab's top-level hostname (critical for `about:blank`,
+ * `srcdoc`, `blob:`, and cross-origin embedded iframes inside a configured site).
+ */
+export function resolveMatchingDomain(frameHostname, tabUrl, domainsData) {
+  const byFrame = findMatchingDomain(frameHostname, domainsData);
+  if (byFrame) return byFrame;
+
+  if (tabUrl && typeof tabUrl === "string") {
+    try {
+      const parsed = new URL(tabUrl);
+      const byTab = findMatchingDomain(parsed.hostname, domainsData);
+      if (byTab) return byTab;
+    } catch (_) {
+      const byTabRaw = findMatchingDomain(tabUrl, domainsData);
+      if (byTabRaw) return byTabRaw;
+    }
+  }
+  return null;
+}
+
+/**
  * Merge newly discovered event listener names reported from a visited website into storage.
  * Preserves existing user on/off choices for already-known event names.
  */
-export async function registerDiscoveredEvents(domain, eventNames = []) {
-  if (!domain || !Array.isArray(eventNames) || eventNames.length === 0) {
-    return { updated: false };
+export async function registerDiscoveredEvents(frameHostname, eventNames = [], tabUrl = "") {
+  if (!Array.isArray(eventNames) || eventNames.length === 0) {
+    return { updated: false, matched: false };
   }
 
   const { domainsData, settings } = await getState();
-  const matchedDomain = findMatchingDomain(domain, domainsData);
+  const matchedDomain = resolveMatchingDomain(frameHostname, tabUrl, domainsData);
   if (!matchedDomain || !domainsData[matchedDomain]) {
-    return { updated: false };
+    return { updated: false, matched: false, settings };
   }
 
   const entry = domainsData[matchedDomain];
@@ -232,10 +343,14 @@ export async function registerDiscoveredEvents(domain, eventNames = []) {
   }
 
   let hasNew = false;
+  const acceptedEvents = [];
+
   for (const rawName of eventNames) {
-    const name = String(rawName || "").trim();
+    if (typeof rawName !== "string") continue;
+    const name = rawName.trim();
     if (!name || name.startsWith("__cheaptrick_")) continue;
 
+    acceptedEvents.push(name);
     if (typeof entry.listeners[name] !== "boolean") {
       entry.listeners[name] = getInitialEventState(name, settings);
       hasNew = true;
@@ -248,8 +363,10 @@ export async function registerDiscoveredEvents(domain, eventNames = []) {
 
   return {
     updated: hasNew,
+    matched: true,
     domain: matchedDomain,
     domainConfig: entry,
+    acceptedEvents,
     settings
   };
 }

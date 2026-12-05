@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ListenerController",
-  "version": "2.0.0",
-  "description": "Detect and toggle website EventListeners on or off in real time.",
+  "version": "2.2.0",
+  "description": "Detect and toggle website EventListeners on or off in real time across pages, SPAs, Shadow DOM, and iframes.",
   "icons": {
     "16": "icon.png",
     "32": "icon.png",
@@ -21,6 +21,34 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "injected.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    }
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "ListenerController",
